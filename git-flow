@@ -1,0 +1,264 @@
+#!/usr/bin/env bash
+# git-flow — single entry point wrapping git-flow (AVH) with a PR-based `finish`
+#
+# Everything is delegated to the native `git flow` EXCEPT `finish`, which does
+# NOT merge or tag locally. Instead it:
+#   1. Pushes the branch to origin
+#   2. Opens a PR (feature/bugfix → develop, release/hotfix → master)
+# After a release/hotfix PR is merged, CI tags verX.Y.Z, creates the GitHub
+# Release and opens a backport PR master → develop.
+#
+# Usage:
+#   scripts/git-flow <action> <type> [name] [extra git-flow args...]
+#   scripts/git-flow install-hooks
+#
+#   type    feature | bugfix | release | hotfix
+#   action  start | publish | pull | track | diff | rebase | checkout |
+#           list | rename | delete        -> native `git flow <type> <action>`
+#           finish                        -> push + PR (custom)
+#
+# Examples:
+#   scripts/git-flow start feature blog-tutorial
+#   scripts/git-flow start hotfix 1.3.2        # branch hotfix/ver1.3.2 from master
+#   scripts/git-flow start release 1.4.0       # branch release/ver1.4.0 from develop
+#   scripts/git-flow finish feature blog-tutorial
+#   scripts/git-flow finish release            # name inferred from current branch
+#
+# Environment:
+#   GIT_FLOW_DRYRUN=1   print what `finish` would do; no push, no PR
+#
+# Requirements: git, git-flow (AVH), gh (GitHub CLI, authenticated) for finish
+#
+# NOTE: run this script by path. Do not put scripts/ on PATH — the name
+# collides with the real git-flow binary (this script resolves the native one
+# itself and skips itself to avoid recursion).
+
+set -euo pipefail
+
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+CYAN='\033[0;36m'
+NC='\033[0m'
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+NATIVE_ACTIONS="start publish pull track diff rebase checkout list rename delete"
+TYPES="feature bugfix release hotfix"
+
+log()   { echo -e "${GREEN}[git-flow]${NC} $*"; }
+warn()  { echo -e "${YELLOW}[git-flow]${NC} $*"; }
+error() { echo -e "${RED}[git-flow]${NC} $*" >&2; exit 1; }
+
+usage() {
+  cat <<EOF
+Usage: scripts/git-flow <action> <type> [name] [extra args]
+       scripts/git-flow install-hooks
+
+  type    feature | bugfix | release | hotfix
+  action  start publish pull track diff rebase checkout list rename delete
+                    -> native: git flow <type> <action> [name]
+          finish    -> push branch + open PR (CI tags releases/hotfixes)
+
+Release/hotfix names are versions: 1.3.2 or ver1.3.2 -> release/ver1.3.2
+
+Examples:
+  scripts/git-flow start feature blog-tutorial
+  scripts/git-flow start hotfix 1.3.2
+  scripts/git-flow finish release
+EOF
+  exit 1
+}
+
+# --- Resolve the native git-flow binary (skipping this script) ---
+find_native() {
+  local candidate
+  while IFS= read -r candidate; do
+    [[ "$(readlink -f "$candidate")" == "$SELF" ]] && continue
+    echo "$candidate"
+    return 0
+  done < <(type -ap git-flow 2>/dev/null; ls /usr/bin/git-flow /usr/local/bin/git-flow 2>/dev/null || true)
+  return 1
+}
+
+native() {
+  [[ "${GIT_FLOW_WRAPPER:-}" == "1" ]] && error "Re-entry detected; refusing to recurse."
+  local bin
+  bin=$(find_native) || error "Native git-flow (AVH) not found. Install: sudo apt install git-flow"
+  GIT_FLOW_WRAPPER=1 "$bin" "$@"
+}
+
+in_list() { [[ " $2 " == *" $1 "* ]]; }
+
+# Normalize a release/hotfix name to verX.Y.Z (accepts 1.2.3, v1.2.3, ver1.2.3)
+normalize_version() {
+  local v="${1#ver}"
+  v="${v#v}"
+  [[ "$v" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+    || error "Invalid version '$1' (expected X.Y.Z, e.g. 1.3.2 or ver1.3.2)"
+  echo "ver${v}"
+}
+
+# --- install-hooks: block native `finish` so the PR stage cannot be bypassed ---
+install_hooks() {
+  local dir t f
+  dir="$(git rev-parse --git-path hooks)"
+  mkdir -p "$dir"
+  for t in $TYPES; do
+    f="${dir}/pre-flow-${t}-finish"
+    if [[ -e "$f" ]] && ! grep -q "managed-by: scripts/git-flow" "$f"; then
+      warn "Skipping ${f} (exists, not managed by this script)"
+      continue
+    fi
+    cat > "$f" <<EOF
+#!/usr/bin/env bash
+# managed-by: scripts/git-flow
+echo "Native 'git flow ${t} finish' is disabled (it merges and tags locally)." >&2
+echo "Use: scripts/git-flow finish ${t} [name]   (opens a PR instead)" >&2
+exit 1
+EOF
+    chmod +x "$f"
+    log "Installed guard hook: ${CYAN}${f}${NC}"
+  done
+}
+
+# --- finish: push + PR ---
+finish() {
+  local type="$1" name="${2:-}"
+  local prefix branch base current
+
+  prefix=$(git config "gitflow.prefix.${type}" || echo "${type}/")
+  current=$(git branch --show-current)
+
+  if [[ -z "$name" ]]; then
+    [[ "$current" == "$prefix"* ]] || error "No name given and current branch '${current}' is not a ${type} branch."
+    name="${current#"$prefix"}"
+  fi
+  if [[ "$type" == "release" || "$type" == "hotfix" ]]; then
+    name=$(normalize_version "$name")
+  fi
+  branch="${prefix}${name}"
+
+  case "$type" in
+    feature|bugfix) base="develop" ;;
+    release|hotfix) base="master" ;;
+  esac
+
+  # Titles
+  local title prefix_t readable
+  case "$type" in
+    feature) prefix_t="feat" ;;
+    bugfix)  prefix_t="fix" ;;
+    *)       prefix_t="" ;;
+  esac
+  if [[ -n "$prefix_t" ]]; then
+    readable=$(echo "$name" | sed 's/-/ /g' | sed 's/\b\(.\)/\u\1/')
+    title="${prefix_t}: ${readable}"
+  else
+    title="Release ${name}"
+  fi
+
+  if [[ "${GIT_FLOW_DRYRUN:-}" == "1" ]]; then
+    log "DRY RUN"
+    echo "  type:   ${type}"
+    echo "  branch: ${branch}"
+    echo "  base:   ${base}"
+    echo "  title:  ${title}"
+    [[ -n "$prefix_t" ]] || echo "  tag:    ${name} (created by CI after merge)"
+    return 0
+  fi
+
+  # Pre-flight
+  command -v gh >/dev/null 2>&1 || error "gh CLI is not installed. Install it: https://cli.github.com/"
+  gh auth status >/dev/null 2>&1 || error "gh CLI is not authenticated. Run: gh auth login"
+  [[ "$current" == "$branch" ]] || error "Expected to be on '${branch}', but on '${current}'.\nSwitch first: git checkout ${branch}"
+  if ! git diff --quiet HEAD 2>/dev/null; then
+    error "Working tree has uncommitted changes. Commit or stash them first."
+  fi
+
+  log "Pushing ${CYAN}${branch}${NC} to origin..."
+  git push -u origin "$branch"
+
+  git fetch -q origin "$base" 2>/dev/null || true
+  local range_base="$base"
+  git rev-parse --verify -q "origin/${base}" >/dev/null && range_base="origin/${base}"
+
+  local commits
+  commits=$(git log "${range_base}..HEAD" --pretty=format:'- %s' --no-merges 2>/dev/null || true)
+  [[ -n "$commits" ]] || commits="- $(git log -1 --pretty=format:'%s')"
+
+  local note=""
+  if [[ "$type" == "release" || "$type" == "hotfix" ]]; then
+    note=$'\n'"Merging this PR tags \`${name}\` on \`master\` (via CI) and opens a backport PR \`master\` → \`develop\`."$'\n'
+  fi
+
+  local body
+  body=$(cat <<EOF
+## Summary
+
+Merges \`${branch}\` into \`${base}\`.
+${note}
+## Commits
+
+${commits}
+
+---
+_Created via scripts/git-flow_
+EOF
+)
+
+  local existing
+  existing=$(gh pr list --head "$branch" --base "$base" --state open --json url -q '.[0].url' 2>/dev/null || true)
+  local pr_url
+  if [[ -n "$existing" ]]; then
+    warn "PR already open: ${existing}"
+    pr_url="$existing"
+  else
+    log "Creating PR: ${CYAN}${title}${NC}  (${branch} → ${base})"
+    pr_url=$(gh pr create --base "$base" --head "$branch" --title "$title" --body "$body" 2>&1)
+    log "PR created: ${CYAN}${pr_url}${NC}"
+  fi
+
+  echo ""
+  log "Next steps:"
+  echo -e "  1. Review and merge the PR on GitHub"
+  if [[ "$type" == "release" || "$type" == "hotfix" ]]; then
+    echo -e "  2. CI tags ${CYAN}${name}${NC}, creates the GitHub Release and opens a backport PR master → develop"
+    echo -e "  3. Merge the backport PR"
+  else
+    echo -e "  2. When ready to ship: scripts/git-flow start release X.Y.Z"
+  fi
+  echo -e "  Cleanup after merge:"
+  echo -e "     git checkout ${base} && git pull origin ${base} && scripts/git-flow delete ${type} ${name}"
+}
+
+# --- Dispatch ---
+ACTION="${1:-}"
+[[ -n "$ACTION" ]] || usage
+
+case "$ACTION" in
+  install-hooks) install_hooks; exit 0 ;;
+  help|-h|--help) usage ;;
+  init|version|config) native "$ACTION" "${@:2}"; exit $? ;;
+esac
+
+TYPE="${2:-}"
+NAME="${3:-}"
+[[ -n "$TYPE" ]] || usage
+in_list "$TYPE" "$TYPES" || error "Invalid type: ${TYPE} (must be: ${TYPES// /, })"
+
+if [[ "$ACTION" == "finish" ]]; then
+  finish "$TYPE" "$NAME"
+  exit 0
+fi
+
+in_list "$ACTION" "$NATIVE_ACTIONS" || error "Unknown action: ${ACTION}"
+
+if [[ -n "$NAME" && ( "$TYPE" == "release" || "$TYPE" == "hotfix" ) ]]; then
+  NAME=$(normalize_version "$NAME")
+fi
+
+if [[ -n "$NAME" ]]; then
+  native "$TYPE" "$ACTION" "$NAME" "${@:4}"
+else
+  native "$TYPE" "$ACTION"
+fi
